@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">屏幕截取</string>
+    <string name="module_description">在 PixelOS 快捷设置中添加屏幕截取磁贴。</string>
+</resources>

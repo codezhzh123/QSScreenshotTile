@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">QS Screenshot Tile</string>
+    <string name="module_description">Adds a Screenshot Quick Settings tile with long screenshot support.</string>
+</resources>
