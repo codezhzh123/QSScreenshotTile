@@ -9,7 +9,9 @@ import android.util.Log;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,254 +22,198 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import io.github.libxposed.api.XposedModule;
-import io.github.libxposed.api.XposedModuleInterface;
 
 /**
- * LSPosed entry point. Runs inside com.android.systemui and adds a "Screenshot" Quick Settings
- * tile on top of the stock legacy QS tile pipeline.
- *
- * <p>Everything that belongs to SystemUI is accessed through reflection because the module's
- * class loader cannot be expected to link against SystemUI's classes directly.</p>
+ * LSPosed entry point. Runs inside com.android.systemui and adds a Screenshot Quick Settings
+ * tile on top of the stock legacy QS tile pipeline. All SystemUI types are accessed via reflection.
  */
 public class ScreenshotModule extends XposedModule {
     private static final String TAG = "QSScreenshotTile";
-    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
-    private static final String TILE_SPEC = "screenshot";
+    private static final String SYSTEMUI = "com.android.systemui";
+    private static final String TILE = "screenshot";
+    private static final String PREFERRED_DONOR = "screenrecord";
+    // Fallback resource ids for PixelOS 17 (Android 17), resolved by name first.
+    private static final int LABEL_FALLBACK = 0x7f130ac9; // quick_settings_screen_capture_label
+    private static final int ICON_FALLBACK = 0x7f08064d;  // ic_global_actions_screenshot
+    private static final long SCREENSHOT_DELAY = 500L;
+    private static final long COLLAPSE_TIMEOUT = 1200L;
+    // Android 17 ScreenshotHelper.takeScreenshot(type, source, handler, callback).
+    private static final int SCREENSHOT_TYPE_FULLSCREEN = 1;
+    // WindowManager.ScreenshotSource.SCREENSHOT_SCREEN_CAPTURE_UI.
+    private static final int SCREENSHOT_SOURCE_SCREEN_CAPTURE_UI = 7;
 
-    // Fallback resource ids for PixelOS 17 (Android 17). They are resolved by name at runtime
-    // first so that the module keeps working when resources move around.
-    private static final int FALLBACK_LABEL_RES = 0x7f130ac9; // quick_settings_screen_capture_label
-    private static final int FALLBACK_ICON_RES = 0x7f08064d;  // ic_global_actions_screenshot
-    private static final long FALLBACK_SCREENSHOT_DELAY_MS = 500L;
-    private static final long POST_COLLAPSE_TIMEOUT_MS = 1200L;
+    private ClassLoader classLoader;
+    private String processName;
 
-    // Donor tiles, checked in order. A donor is a real stock tile that gets instantiated by
-    // QSFactoryImpl and then re-labelled as our screenshot tile.
-    private static final String[] PREFERRED_DONORS = {
-            "screenrecord", "flashlight", "dark", "night", "inversion", "colorinversion",
-            "camera", "cameratoggle", "location", "qr_code_scanner", "saver", "airplane",
-            "rotation", "battery", "dnd", "alarm", "controls", "work", "hotspot"
-    };
+    private Class<?> tileSpecClass;
+    private Object tileSpecCompanion;
+    private Object systemCategory;
+    private Method tileSpecCreate;
+    private Method tileSpecGetSpec;
+    private Method setTileSpec;
+    private Method loadResourceIcon;
+    private Field tileSpecField;
 
-    private ClassLoader mClassLoader;
-    private String mProcessName;
-    private Handler mMainHandler;
-
-    // Resolved SystemUI / framework classes and members.
-    private Class<?> mTileSpecClass;
-    private Object mTileSpecCompanion;
-    private Method mTileSpecCreate;
-    private Method mTileSpecGetSpec;
-    private Class<?> mTileImplClass;
-    private Field mTileSpecField;
-    private Method mMaybeLoadResourceIcon;
-
-    // Cached resources / state.
-    private volatile Resources mSystemUiResources;
-    private volatile int mLabelRes;
-    private volatile int mIconRes;
-    private volatile Object mTileConfig;
-    private volatile Object mShadeController;
-    private volatile Object mScreenshotHelper;
-
-    private final Set<Class<?>> mHookedTileClasses = ConcurrentHashMap.newKeySet();
+    private volatile Resources systemUiResources;
+    private volatile int labelRes;
+    private volatile int iconRes;
+    private volatile Object tileConfig;
+    private volatile Object shadeController;
+    private volatile Object screenshotHelper;
+    private Method takeScreenshot;
+    private final Set<Class<?>> hookedTileClasses = ConcurrentHashMap.newKeySet();
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        mProcessName = param.getProcessName();
-        log(Log.INFO, TAG, "Loaded module in " + mProcessName
-                + " (" + getFrameworkName() + " " + getFrameworkVersion() + ")");
+        processName = param.getProcessName();
     }
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!SYSTEMUI_PACKAGE.equals(param.getPackageName())) {
+        if (!SYSTEMUI.equals(param.getPackageName())
+                || (processName != null && !SYSTEMUI.equals(processName))) {
             return;
         }
-        if (mProcessName != null && !SYSTEMUI_PACKAGE.equals(mProcessName)) {
-            // Secondary processes (e.g. :screenshot) do not host Quick Settings.
-            log(Log.INFO, TAG, "Skipping secondary process " + mProcessName);
-            return;
-        }
-        mClassLoader = param.getClassLoader();
-        mMainHandler = new Handler(Looper.getMainLooper());
+        classLoader = param.getClassLoader();
         try {
             resolveHostClasses();
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Unable to resolve SystemUI classes", t);
             return;
         }
-        installHooks();
-    }
 
-    // ---------------------------------------------------------------------------------------------
-    // Hook installation
-    // ---------------------------------------------------------------------------------------------
-
-    private void resolveHostClasses() throws Throwable {
-        mTileImplClass = loadClass("com.android.systemui.qs.tileimpl.QSTileImpl");
-        mTileSpecClass = loadClass("com.android.systemui.qs.pipeline.shared.TileSpec");
-
-        mTileSpecField = findField(mTileImplClass, "mTileSpec");
-
-        Class<?> companionClass = loadClass("com.android.systemui.qs.pipeline.shared.TileSpec$Companion");
-        mTileSpecCompanion = mTileSpecClass.getField("Companion").get(null);
-        mTileSpecCreate = companionClass.getDeclaredMethod("create", String.class);
-        mTileSpecCreate.setAccessible(true);
-        mTileSpecGetSpec = findMethod(mTileSpecClass, "getSpec");
-
-        mMaybeLoadResourceIcon = mTileImplClass.getDeclaredMethod(
-                "maybeLoadResourceIcon", int.class, Context.class);
-        mMaybeLoadResourceIcon.setAccessible(true);
-    }
-
-    private void installHooks() {
-        hookSafely("QSFactoryImpl.createTile", this::hookQsFactory);
-        hookSafely("QSTileImpl click/longClick/secondaryClick", this::hookTileClicks);
+        hookSafely("QSFactoryImpl", this::hookQsFactory);
+        hookSafely("QSTileImpl click", this::hookTileClicks);
         hookSafely("TilesSettingConverter", this::hookTilesSettingConverter);
         hookSafely("StockTilesRepository", this::hookStockTilesRepository);
         hookSafely("QSTileConfigProviderImpl", this::hookTileConfigProvider);
         hookSafely("EditTileData", this::hookEditTileData);
     }
 
-    private void hookSafely(String name, HookInstaller installer) {
+    private void resolveHostClasses() throws Throwable {
+        Class<?> tileImpl = loadClass("com.android.systemui.qs.tileimpl.QSTileImpl");
+        tileSpecClass = loadClass("com.android.systemui.qs.pipeline.shared.TileSpec");
+        tileSpecField = require(findField(tileImpl, "mTileSpec"), "QSTileImpl.mTileSpec");
+        tileSpecCompanion = tileSpecClass.getField("Companion").get(null);
+        tileSpecCreate = require(findMethod(loadClass(
+                "com.android.systemui.qs.pipeline.shared.TileSpec$Companion"), "create", String.class),
+                "TileSpec.Companion.create");
+        tileSpecGetSpec = require(findMethod(tileSpecClass, "getSpec"), "TileSpec.getSpec");
+        setTileSpec = require(findMethod(tileImpl, "setTileSpec", String.class),
+                "QSTileImpl.setTileSpec");
+        loadResourceIcon = require(findMethod(tileImpl, "maybeLoadResourceIcon",
+                int.class, Context.class), "QSTileImpl.maybeLoadResourceIcon");
+        systemCategory = loadClass("com.android.systemui.qs.shared.model.TileCategory")
+                .getField("PROVIDED_BY_SYSTEM_APP").get(null);
+    }
+
+    private interface HookAction {
+        void run() throws Throwable;
+    }
+
+    private void hookSafely(String name, HookAction action) {
         try {
-            installer.install();
+            action.run();
             log(Log.INFO, TAG, "Hooked " + name);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook " + name, t);
         }
     }
 
-    private interface HookInstaller {
-        void install() throws Throwable;
-    }
-
-    /**
-     * Replaces QSFactoryImpl.createTile("screenshot") with a donor tile created through the
-     * original factory, then re-targets that tile to our spec.
-     */
     private void hookQsFactory() throws Throwable {
-        Class<?> factoryClass = loadClass("com.android.systemui.qs.tileimpl.QSFactoryImpl");
-        Method createTile = factoryClass.getDeclaredMethod("createTile", String.class);
-        Field tileMapField = factoryClass.getDeclaredField("mTileMap");
-        tileMapField.setAccessible(true);
+        Class<?> factory = loadClass("com.android.systemui.qs.tileimpl.QSFactoryImpl");
+        Method create = factory.getDeclaredMethod("createTile", String.class);
+        Field tileMap = require(findField(factory, "mTileMap"), "QSFactoryImpl.mTileMap");
 
-        hook(createTile).intercept(chain -> {
-            String spec = (String) chain.getArg(0);
-            if (!TILE_SPEC.equals(spec)) {
-                return chain.proceed();
-            }
-            Object tile = null;
+        hook(create).intercept(chain -> {
+            if (!TILE.equals(chain.getArg(0))) return chain.proceed();
             try {
-                Object factory = chain.getThisObject();
-                String donor = chooseDonorSpec(tileMapField.get(factory));
+                String donor = chooseDonor(tileMap.get(chain.getThisObject()));
                 if (donor == null) {
-                    log(Log.ERROR, TAG, "No donor tile spec found in QSFactoryImpl.mTileMap");
+                    log(Log.ERROR, TAG, "No donor tile found in QSFactoryImpl.mTileMap");
                     return null;
                 }
-                tile = chain.proceed(new Object[]{donor});
+                Object tile = chain.proceed(new Object[]{donor});
                 if (tile == null) {
-                    log(Log.ERROR, TAG, "Donor tile '" + donor + "' could not be created");
+                    log(Log.ERROR, TAG, "Failed to create donor tile " + donor);
                     return null;
                 }
-                setTileSpec(tile, TILE_SPEC);
+                setTileSpec.invoke(tile, TILE);
                 hookTileStateUpdater(tile.getClass());
-                captureShadeControllerFromTile(tile);
-                log(Log.INFO, TAG, "Created screenshot tile (donor=" + donor + ")");
+                captureShadeController(tile);
+                return tile;
             } catch (Throwable t) {
                 log(Log.ERROR, TAG, "Failed to create screenshot tile", t);
+                return null;
             }
-            return tile;
         });
     }
 
-    private String chooseDonorSpec(Object tileMapObject) {
-        if (!(tileMapObject instanceof Map)) {
-            return null;
-        }
-        Map<?, ?> tileMap = (Map<?, ?>) tileMapObject;
-        for (String candidate : PREFERRED_DONORS) {
-            if (tileMap.containsKey(candidate)) {
-                return candidate;
-            }
-        }
-        for (Object key : tileMap.keySet()) {
+    private String chooseDonor(Object value) {
+        if (!(value instanceof Map)) return null;
+        Map<?, ?> tiles = (Map<?, ?>) value;
+        if (tiles.containsKey(PREFERRED_DONOR)) return PREFERRED_DONOR;
+        for (Object key : tiles.keySet()) {
             if (key instanceof String) {
-                String candidate = (String) key;
-                if (!TILE_SPEC.equals(candidate) && !candidate.startsWith("custom(")) {
-                    return candidate;
-                }
+                String spec = (String) key;
+                if (!TILE.equals(spec) && !spec.startsWith("custom(")) return spec;
             }
         }
         return null;
     }
 
-    private void setTileSpec(Object tile, String spec) throws Throwable {
-        Method setTileSpec = findMethod(mTileImplClass, "setTileSpec", String.class);
-        if (setTileSpec == null) {
-            throw new NoSuchMethodException("QSTileImpl.setTileSpec(String)");
+    private void captureShadeController(Object tile) {
+        if (shadeController != null) return;
+        try {
+            Object panel = readField(tile, "mPanelInteractor");
+            Object controller = panel == null ? null : readField(panel, "shadeController");
+            if (controller != null) shadeController = controller;
+        } catch (Throwable ignored) {
         }
-        setTileSpec.invoke(tile, spec);
     }
 
-    /**
-     * Hooks handleUpdateState on the donor tile class once and overwrites the state for tiles
-     * whose spec is "screenshot". Runs after the original method so all fields are ours.
-     */
     private void hookTileStateUpdater(Class<?> tileClass) {
-        if (!mHookedTileClasses.add(tileClass)) {
-            return;
-        }
-        Method handleUpdateState = findTwoArgMethod(tileClass, "handleUpdateState");
-        if (handleUpdateState == null) {
-            mHookedTileClasses.remove(tileClass);
-            log(Log.WARN, TAG, "No handleUpdateState on " + tileClass.getName());
+        if (!hookedTileClasses.add(tileClass)) return;
+        Method update = findMethodByArity(tileClass, "handleUpdateState", 2);
+        if (update == null || Modifier.isAbstract(update.getModifiers())) {
+            hookedTileClasses.remove(tileClass);
+            log(Log.WARN, TAG, "No concrete handleUpdateState on " + tileClass.getName());
             return;
         }
         try {
-            hook(handleUpdateState).intercept(chain -> {
+            hook(update).intercept(chain -> {
                 Object result = chain.proceed();
                 try {
                     Object tile = chain.getThisObject();
                     if (isScreenshotTile(tile)) {
-                        Object state = chain.getArg(0);
-                        Context context = (Context) getField(tile, "mContext");
-                        applyScreenshotState(state, context);
+                        applyScreenshotState(chain.getArg(0), (Context) readField(tile, "mContext"));
                     }
                 } catch (Throwable t) {
-                    log(Log.ERROR, TAG, "Failed to apply screenshot tile state", t);
+                    log(Log.ERROR, TAG, "Failed to update screenshot tile state", t);
                 }
                 return result;
             });
-            log(Log.INFO, TAG, "Hooked handleUpdateState on " + tileClass.getName());
         } catch (Throwable t) {
-            mHookedTileClasses.remove(tileClass);
-            log(Log.ERROR, TAG, "Failed to hook handleUpdateState on " + tileClass.getName(), t);
+            hookedTileClasses.remove(tileClass);
+            log(Log.ERROR, TAG, "Failed to hook tile state", t);
         }
     }
 
     private void applyScreenshotState(Object state, Context context) {
-        if (state == null || context == null) {
-            return;
-        }
-        Resources resources = context.getResources();
-        int labelRes = resolveRes(resources, "quick_settings_screen_capture_label",
-                "string", FALLBACK_LABEL_RES, true);
-        int iconRes = resolveRes(resources, "ic_global_actions_screenshot",
-                "drawable", FALLBACK_ICON_RES, false);
-        CharSequence label;
+        if (state == null || context == null) return;
+        Resources res = context.getResources();
+        int labelId = resource(res, "string", "quick_settings_screen_capture_label", LABEL_FALLBACK);
+        int iconId = resource(res, "drawable", "ic_global_actions_screenshot", ICON_FALLBACK);
+        CharSequence title;
         try {
-            label = resources.getString(labelRes);
-        } catch (Throwable t) {
-            label = "Screenshot";
+            title = res.getString(labelId);
+        } catch (Throwable ignored) {
+            title = "Screenshot";
         }
 
-        // QSTile.State fields. Keep the tile single-purpose: no secondary label, no long click
-        // settings page and no expanded view.
-        setField(state, "spec", TILE_SPEC);
-        setField(state, "label", label);
-        setField(state, "contentDescription", label);
+        setField(state, "spec", TILE);
+        setField(state, "label", title);
+        setField(state, "contentDescription", title);
         setField(state, "secondaryLabel", null);
         setField(state, "dualLabelContentDescription", null);
         setField(state, "stateDescription", null);
@@ -283,544 +229,347 @@ public class ScreenshotModule extends XposedModule {
         setField(state, "sideViewCustomDrawable", null);
 
         try {
-            Object icon = mMaybeLoadResourceIcon.invoke(null, iconRes, context);
-            if (icon != null) {
-                setField(state, "icon", icon);
-            }
+            Object icon = loadResourceIcon.invoke(null, iconId, context);
+            if (icon != null) setField(state, "icon", icon);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to load screenshot tile icon", t);
         }
     }
 
     private void hookTileClicks() throws Throwable {
+        Class<?> tileImpl = loadClass("com.android.systemui.qs.tileimpl.QSTileImpl");
         for (String name : new String[]{"click", "longClick", "secondaryClick"}) {
-            Method method = findOneArgMethod(mTileImplClass, name);
-            if (method == null) {
-                log(Log.WARN, TAG, "QSTileImpl." + name + " not found");
-                continue;
-            }
-            final boolean isPrimaryClick = "click".equals(name);
+            Method method = findMethodByArity(tileImpl, name, 1);
+            if (method == null) continue;
+            final boolean primary = "click".equals(name);
             hook(method).intercept(chain -> {
                 Object tile = chain.getThisObject();
-                if (isScreenshotTile(tile)) {
-                    if (isPrimaryClick) {
-                        Context context = null;
-                        try {
-                            context = (Context) getField(tile, "mContext");
-                        } catch (Throwable t) {
-                            log(Log.ERROR, TAG, "Failed to read QSTileImpl.mContext", t);
-                        }
-                        performScreenshotAction(context);
+                if (!isScreenshotTile(tile)) return chain.proceed();
+                if (primary) {
+                    try {
+                        performScreenshotAction((Context) readField(tile, "mContext"));
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "Failed to read tile context", t);
                     }
-                    return null;
                 }
-                return chain.proceed();
+                return null;
             });
         }
     }
 
     private boolean isScreenshotTile(Object tile) {
-        if (tile == null || mTileSpecField == null) {
-            return false;
-        }
         try {
-            return TILE_SPEC.equals(mTileSpecField.get(tile));
-        } catch (Throwable t) {
+            return tile != null && TILE.equals(tileSpecField.get(tile));
+        } catch (Throwable ignored) {
             return false;
         }
     }
 
-    /**
-     * Ensures our tile is present at the start of the first Quick Settings page in every non-empty
-     * tile list parsed from Settings.Secure.QS_TILES. Empty settings are left untouched so the
-     * system's "use default tiles" fallback still works.
-     */
     private void hookTilesSettingConverter() throws Throwable {
         Class<?> converter = loadClass(
                 "com.android.systemui.qs.pipeline.data.repository.TilesSettingConverter");
-        Method toTilesList = converter.getDeclaredMethod("toTilesList", String.class);
-        Method toTilesSet = converter.getDeclaredMethod("toTilesSet", String.class);
-
-        hook(toTilesList).intercept(chain -> {
+        hook(converter.getDeclaredMethod("toTilesList", String.class)).intercept(chain -> {
             Object result = chain.proceed();
-            if (result instanceof List && !((List<?>) result).isEmpty()) {
-                @SuppressWarnings("unchecked")
-                List<Object> list = (List<Object>) result;
-                return ensureScreenshotInList(list);
-            }
-            return result;
+            return result instanceof List && !((List<?>) result).isEmpty()
+                    ? ensureTileInList((List<?>) result) : result;
         });
-
-        hook(toTilesSet).intercept(chain -> {
+        hook(converter.getDeclaredMethod("toTilesSet", String.class)).intercept(chain -> {
             Object result = chain.proceed();
-            if (result instanceof Set && !((Set<?>) result).isEmpty()) {
-                Set<?> original = (Set<?>) result;
-                boolean present = false;
-                for (Object item : original) {
-                    if (TILE_SPEC.equals(specOf(item))) {
-                        present = true;
-                        break;
-                    }
-                }
-                if (!present) {
-                    Set<Object> copy = new LinkedHashSet<>(original);
-                    Object spec = createTileSpec();
-                    if (spec != null) {
-                        copy.add(spec);
-                    }
-                    return copy;
-                }
+            if (!(result instanceof Set) || ((Set<?>) result).isEmpty()
+                    || containsTile((Collection<?>) result)) {
+                return result;
             }
-            return result;
+            Set<Object> copy = new LinkedHashSet<>((Set<?>) result);
+            Object spec = createTileSpec();
+            if (spec != null) copy.add(spec);
+            return copy;
         });
     }
 
-    private List<Object> ensureScreenshotInList(List<Object> original) {
+    private List<?> ensureTileInList(List<?> source) {
         int existing = -1;
-        for (int i = 0; i < original.size(); i++) {
-            if (TILE_SPEC.equals(specOf(original.get(i)))) {
+        for (int i = 0; i < source.size(); i++) {
+            if (TILE.equals(specOf(source.get(i)))) {
                 existing = i;
                 break;
             }
         }
         // Keep the tile where the user placed it as long as it is on the first page.
-        if (existing == 0 || existing == 1) {
-            return original;
+        if (existing == 0 || existing == 1) return source;
+        Object spec = existing < 0 ? createTileSpec() : source.get(existing);
+        if (spec == null) return source;
+        List<Object> copy = new ArrayList<>(source.size() + 1);
+        for (Object item : source) {
+            if (!TILE.equals(specOf(item))) copy.add(item);
         }
-        Object spec = existing >= 0 ? original.get(existing) : createTileSpec();
-        if (spec == null) {
-            return original;
-        }
-        ArrayList<Object> copy = new ArrayList<>(original.size() + 1);
-        for (Object item : original) {
-            if (!TILE_SPEC.equals(specOf(item))) {
-                copy.add(item);
-            }
-        }
-        // Position 1 keeps the first tile (usually the large Internet tile) untouched while making
-        // the screenshot button visible on the first Quick Settings page.
+        // Position 1 keeps the first tile (usually the large Internet tile) untouched.
         copy.add(Math.min(1, copy.size()), spec);
         return copy;
     }
 
-    /**
-     * Adds the tile to the stock tile list so it shows up in the Quick Settings edit UI.
-     */
-    private void hookStockTilesRepository() throws Throwable {
-        Class<?> repoClass = loadClass(
-                "com.android.systemui.qs.panels.data.repository.StockTilesRepository");
-        Constructor<?> constructor = repoClass.getDeclaredConstructor(Resources.class);
-        Field stockTilesField = findField(repoClass, "stockTiles");
-        if (stockTilesField == null) {
-            throw new NoSuchFieldException("StockTilesRepository.stockTiles");
+    private boolean containsTile(Collection<?> tiles) {
+        for (Object item : tiles) {
+            if (TILE.equals(specOf(item))) return true;
         }
+        return false;
+    }
+
+    private void hookStockTilesRepository() throws Throwable {
+        Class<?> repo = loadClass(
+                "com.android.systemui.qs.panels.data.repository.StockTilesRepository");
+        Constructor<?> constructor = repo.getDeclaredConstructor(Resources.class);
+        Field stockTiles = require(findField(repo, "stockTiles"), "StockTilesRepository.stockTiles");
+
         hook(constructor).intercept(chain -> {
             Object resources = chain.getArg(0);
             Object result = chain.proceed();
-            if (resources instanceof Resources) {
-                mSystemUiResources = (Resources) resources;
-            }
+            if (resources instanceof Resources) systemUiResources = (Resources) resources;
             try {
-                Object repository = chain.getThisObject();
-                if (repository != null) {
-                    Object value = stockTilesField.get(repository);
-                    if (value instanceof List) {
+                Object list = stockTiles.get(chain.getThisObject());
+                if (list instanceof List && !containsTile((List<?>) list)) {
+                    Object spec = createTileSpec();
+                    if (spec != null) {
                         @SuppressWarnings("unchecked")
-                        List<Object> stockTiles = (List<Object>) value;
-                        boolean present = false;
-                        for (Object item : stockTiles) {
-                            if (TILE_SPEC.equals(specOf(item))) {
-                                present = true;
-                                break;
-                            }
-                        }
-                        if (!present) {
-                            Object spec = createTileSpec();
-                            if (spec != null) {
-                                stockTiles.add(spec);
-                            }
-                        }
+                        List<Object> tiles = (List<Object>) list;
+                        tiles.add(spec);
                     }
                 }
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "Failed to extend StockTilesRepository", t);
+                log(Log.ERROR, TAG, "Failed to extend stock tiles", t);
             }
             return result;
         });
     }
 
-    /**
-     * Supplies icon and label for the edit UI (icon, label, category) of the screenshot tile.
-     */
     private void hookTileConfigProvider() throws Throwable {
-        Class<?> providerClass = loadClass(
+        Class<?> provider = loadClass(
                 "com.android.systemui.qs.tiles.base.shared.model.QSTileConfigProviderImpl");
-        Class<?> eventLoggerClass = loadClass("com.android.systemui.qs.QsEventLoggerImpl");
-        Constructor<?> constructor =
-                providerClass.getDeclaredConstructor(Map.class, eventLoggerClass);
+        Class<?> eventLogger = loadClass("com.android.systemui.qs.QsEventLoggerImpl");
+        Constructor<?> constructor = provider.getDeclaredConstructor(Map.class, eventLogger);
+
         hook(constructor).intercept(chain -> {
-            Object originalMap = chain.getArg(0);
-            Object eventLogger = chain.getArg(1);
+            Object original = chain.getArg(0);
             Object config = getOrCreateTileConfig();
-            if (originalMap instanceof Map && config != null) {
-                Map<Object, Object> updated = new LinkedHashMap<>();
-                updated.putAll((Map<?, ?>) originalMap);
-                updated.put(TILE_SPEC, config);
-                Object result = chain.proceed(new Object[]{updated, eventLogger});
-                log(Log.INFO, TAG, "Injected screenshot config into QSTileConfigProviderImpl");
-                return result;
-            }
-            return chain.proceed();
+            if (!(original instanceof Map) || config == null) return chain.proceed();
+            Map<Object, Object> copy = new LinkedHashMap<>((Map<?, ?>) original);
+            copy.put(TILE, config);
+            return chain.proceed(new Object[]{copy, chain.getArg(1)});
         });
 
-        Method hasConfig = findMethod(providerClass, "hasConfig", String.class);
-        Method getConfig = findMethod(providerClass, "getConfig", String.class);
-        if (hasConfig == null || getConfig == null) {
-            throw new NoSuchMethodException("QSTileConfigProviderImpl.hasConfig/getConfig");
-        }
-
-        hook(hasConfig).intercept(chain -> {
-            if (TILE_SPEC.equals(chain.getArg(0))) {
-                return Boolean.TRUE;
-            }
-            return chain.proceed();
-        });
-
+        Method hasConfig = require(findMethod(provider, "hasConfig", String.class),
+                "QSTileConfigProviderImpl.hasConfig");
+        Method getConfig = require(findMethod(provider, "getConfig", String.class),
+                "QSTileConfigProviderImpl.getConfig");
+        hook(hasConfig).intercept(chain -> TILE.equals(chain.getArg(0))
+                ? true : chain.proceed());
         hook(getConfig).intercept(chain -> {
-            if (TILE_SPEC.equals(chain.getArg(0))) {
+            if (TILE.equals(chain.getArg(0))) {
                 Object config = getOrCreateTileConfig();
-                if (config != null) {
-                    return config;
-                }
+                if (config != null) return config;
             }
             return chain.proceed();
         });
     }
 
     private Object getOrCreateTileConfig() {
-        Object config = mTileConfig;
-        if (config != null) {
-            return config;
-        }
+        Object config = tileConfig;
+        if (config != null) return config;
         synchronized (this) {
-            config = mTileConfig;
-            if (config != null) {
-                return config;
-            }
+            if (tileConfig != null) return tileConfig;
             try {
-                Resources resources = mSystemUiResources;
-                int iconRes = resolveRes(resources, "ic_global_actions_screenshot",
-                        "drawable", FALLBACK_ICON_RES, false);
-                int labelRes = resolveRes(resources, "quick_settings_screen_capture_label",
-                        "string", FALLBACK_LABEL_RES, true);
+                Resources res = systemUiResources;
+                int icon = resource(res, "drawable", "ic_global_actions_screenshot", ICON_FALLBACK);
+                int label = resource(res, "string", "quick_settings_screen_capture_label", LABEL_FALLBACK);
 
-                Class<?> uiConfigClass = loadClass(
+                Class<?> uiConfig = loadClass(
                         "com.android.systemui.qs.tiles.base.shared.model.QSTileUIConfig$Resource");
-                Constructor<?> uiConfigCtor = uiConfigClass.getDeclaredConstructor(int.class, int.class);
-                Object uiConfig = uiConfigCtor.newInstance(iconRes, labelRes);
-
-                Class<?> instanceIdClass = loadClass("com.android.internal.logging.InstanceId");
-                Method fakeInstanceId = findMethod(instanceIdClass, "fakeInstanceId", int.class);
-                Object instanceId = fakeInstanceId == null ? null : fakeInstanceId.invoke(null, -1);
+                Object ui = uiConfig.getDeclaredConstructor(int.class, int.class)
+                        .newInstance(icon, label);
+                Class<?> instanceId = loadClass("com.android.internal.logging.InstanceId");
+                Method fakeId = findMethod(instanceId, "fakeInstanceId", int.class);
+                Object id = fakeId == null ? null : fakeId.invoke(null, -1);
 
                 Class<?> configClass = loadClass(
                         "com.android.systemui.qs.tiles.base.shared.model.QSTileConfig");
-                Class<?> uiConfigBase = loadClass(
+                Class<?> uiBase = loadClass(
                         "com.android.systemui.qs.tiles.base.shared.model.QSTileUIConfig");
-                Class<?> policyClass = loadClass(
+                Class<?> policy = loadClass(
                         "com.android.systemui.qs.tiles.base.shared.model.QSTilePolicy");
-                Constructor<?> configCtor = configClass.getDeclaredConstructor(
-                        mTileSpecClass, uiConfigBase, instanceIdClass,
-                        loadClass("com.android.systemui.qs.shared.model.TileCategory"),
-                        String.class, policyClass, int.class);
-                // 0x70 -> Kotlin defaults: metricsSpec = spec, policy = NoRestrictions,
-                // autoRemoveOnUnavailable = true.
-                config = configCtor.newInstance(
-                        createTileSpec(), uiConfig, instanceId, getProvidedBySystemAppCategory(),
+                Constructor<?> ctor = configClass.getDeclaredConstructor(tileSpecClass, uiBase,
+                        instanceId, systemCategory.getClass(), String.class, policy, int.class);
+                // Kotlin default arguments: metricsSpec=spec, NoRestrictions, auto-remove=true.
+                tileConfig = ctor.newInstance(createTileSpec(), ui, id, systemCategory,
                         null, null, 0x70);
-                mTileConfig = config;
-                log(Log.INFO, TAG, "Created QSTileConfig for screenshot tile");
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "Failed to create QSTileConfig", t);
+                log(Log.ERROR, TAG, "Failed to create tile config", t);
             }
-            return config;
+            return tileConfig;
         }
     }
 
-    private Object getProvidedBySystemAppCategory() throws Throwable {
-        Class<?> categoryClass = loadClass(
-                "com.android.systemui.qs.shared.model.TileCategory");
-        return categoryClass.getField("PROVIDED_BY_SYSTEM_APP").get(null);
-    }
-
-    /**
-     * Customizes the edit UI entry for the screenshot tile. {@code EditTilesListInteractor}
-     * normally reads icon, label and category from {@code QSTileConfig}; this constructor hook is
-     * the reliable safety net in case those provider lookups were inlined or the provider instance
-     * predates our hooks.
-     */
     private void hookEditTileData() throws Throwable {
-        Class<?> editTileDataClass = loadClass(
-                "com.android.systemui.qs.panels.shared.model.EditTileData");
-        Class<?> iconClass = loadClass("com.android.systemui.common.shared.model.Icon");
-        Class<?> textClass = loadClass("com.android.systemui.common.shared.model.Text");
-        Class<?> textLoadedClass = loadClass(
-                "com.android.systemui.common.shared.model.Text$Loaded");
-        Class<?> iconLoadedClass = loadClass(
-                "com.android.systemui.common.shared.model.Icon$Loaded");
-        Class<?> categoryClass = loadClass("com.android.systemui.qs.shared.model.TileCategory");
-        Constructor<?> constructor = editTileDataClass.getDeclaredConstructor(
-                mTileSpecClass, iconClass, textClass, textLoadedClass, iconLoadedClass,
-                categoryClass);
+        Class<?> editData = loadClass("com.android.systemui.qs.panels.shared.model.EditTileData");
+        Class<?> icon = loadClass("com.android.systemui.common.shared.model.Icon");
+        Class<?> text = loadClass("com.android.systemui.common.shared.model.Text");
+        Class<?> textLoaded = loadClass("com.android.systemui.common.shared.model.Text$Loaded");
+        Class<?> iconLoaded = loadClass("com.android.systemui.common.shared.model.Icon$Loaded");
+        Constructor<?> constructor = editData.getDeclaredConstructor(
+                tileSpecClass, icon, text, textLoaded, iconLoaded, systemCategory.getClass());
+
         hook(constructor).intercept(chain -> {
-            Object tileSpec = chain.getArg(0);
-            if (!TILE_SPEC.equals(specOf(tileSpec))) {
-                return chain.proceed();
-            }
+            Object spec = chain.getArg(0);
+            if (!TILE.equals(specOf(spec))) return chain.proceed();
             try {
-                Resources resources = mSystemUiResources;
-                int iconRes = resolveRes(resources, "ic_global_actions_screenshot",
-                        "drawable", FALLBACK_ICON_RES, false);
-                int labelRes = resolveRes(resources, "quick_settings_screen_capture_label",
-                        "string", FALLBACK_LABEL_RES, true);
-                Object icon = createResourceIcon(iconRes, labelRes);
-                Object label = createResourceText(labelRes);
-                Object result = chain.proceed(new Object[]{
-                        tileSpec, icon, label, null, null, getProvidedBySystemAppCategory()});
-                log(Log.INFO, TAG, "Customized EditTileData for screenshot tile (icon="
-                        + iconRes + ", label=" + labelRes + ")");
-                return result;
+                Resources res = systemUiResources;
+                int iconId = resource(res, "drawable", "ic_global_actions_screenshot", ICON_FALLBACK);
+                int labelId = resource(res, "string", "quick_settings_screen_capture_label",
+                        LABEL_FALLBACK);
+                return chain.proceed(new Object[]{spec, createResourceIcon(iconId, labelId),
+                        createResourceText(labelId), null, null, systemCategory});
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "Failed to customize EditTileData", t);
+                log(Log.ERROR, TAG, "Failed to customize edit tile", t);
                 return chain.proceed();
             }
         });
     }
 
-    private Object createResourceIcon(int iconRes, int labelRes) throws Throwable {
-        Class<?> contentDescriptionClass = loadClass(
+    private Object createResourceIcon(int icon, int label) throws Throwable {
+        Class<?> description = loadClass(
                 "com.android.systemui.common.shared.model.ContentDescription");
-        Class<?> contentDescriptionResourceClass = loadClass(
+        Class<?> descriptionResource = loadClass(
                 "com.android.systemui.common.shared.model.ContentDescription$Resource");
-        Constructor<?> contentDescriptionCtor =
-                contentDescriptionResourceClass.getDeclaredConstructor(int.class);
-        Object contentDescription = contentDescriptionCtor.newInstance(labelRes);
-
-        Class<?> iconResourceClass = loadClass(
+        Object desc = descriptionResource.getDeclaredConstructor(int.class).newInstance(label);
+        Class<?> iconResource = loadClass(
                 "com.android.systemui.common.shared.model.Icon$Resource");
-        Constructor<?> iconCtor =
-                iconResourceClass.getDeclaredConstructor(int.class, contentDescriptionClass);
-        return iconCtor.newInstance(iconRes, contentDescription);
+        return iconResource.getDeclaredConstructor(int.class, description).newInstance(icon, desc);
     }
 
-    private Object createResourceText(int labelRes) throws Throwable {
-        Class<?> textResourceClass = loadClass(
-                "com.android.systemui.common.shared.model.Text$Resource");
-        Constructor<?> textCtor = textResourceClass.getDeclaredConstructor(int.class);
-        return textCtor.newInstance(labelRes);
+    private Object createResourceText(int label) throws Throwable {
+        return loadClass("com.android.systemui.common.shared.model.Text$Resource")
+                .getDeclaredConstructor(int.class).newInstance(label);
     }
-
-    /**
-     * Reads the PanelInteractor from a donor tile (ScreenRecordTile has one) and grabs its
-     * ShadeController so the tile can collapse the shade before taking the screenshot.
-     */
-    private void captureShadeControllerFromTile(Object tile) {
-        if (mShadeController != null || tile == null) {
-            return;
-        }
-        try {
-            Field panelField = findField(tile.getClass(), "mPanelInteractor");
-            if (panelField == null) {
-                return;
-            }
-            Object panelInteractor = panelField.get(tile);
-            if (panelInteractor == null) {
-                return;
-            }
-            Field shadeField = findField(panelInteractor.getClass(), "shadeController");
-            if (shadeField == null) {
-                return;
-            }
-            Object shadeController = shadeField.get(panelInteractor);
-            if (shadeController != null) {
-                mShadeController = shadeController;
-                log(Log.INFO, TAG, "Captured ShadeController from donor tile ("
-                        + shadeController.getClass().getName() + ")");
-            }
-        } catch (Throwable t) {
-            log(Log.WARN, TAG, "Unable to capture ShadeController from donor tile", t);
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // Screenshot action
-    // ---------------------------------------------------------------------------------------------
 
     private void performScreenshotAction(Context context) {
         if (context == null) {
             log(Log.ERROR, TAG, "Screenshot tile has no context");
             return;
         }
-        Context appContext = context.getApplicationContext() != null
-                ? context.getApplicationContext() : context;
-        Handler handler = mMainHandler != null ? mMainHandler : new Handler(Looper.getMainLooper());
-        AtomicBoolean triggered = new AtomicBoolean(false);
-        Runnable capture = () -> {
-            if (triggered.compareAndSet(false, true)) {
-                takeScreenshot(appContext, handler);
-            }
+        Context application = context.getApplicationContext();
+        final Context app = application == null ? context : application;
+        final Handler handler = new Handler(Looper.getMainLooper());
+        final AtomicBoolean fired = new AtomicBoolean();
+        final Runnable capture = () -> {
+            if (fired.compareAndSet(false, true)) requestScreenshot(app, handler);
         };
 
-        Object shadeController = mShadeController;
-        if (shadeController != null) {
-            ArrayList<Runnable> postCollapseActions = null;
+        Object shade = shadeController;
+        if (shade != null) {
             try {
-                Field field = findField(shadeController.getClass(), "postCollapseActions");
-                if (field != null) {
-                    Object value = field.get(shadeController);
-                    if (value instanceof ArrayList) {
-                        @SuppressWarnings("unchecked")
-                        ArrayList<Runnable> list = (ArrayList<Runnable>) value;
-                        postCollapseActions = list;
+                Method collapse = findMethod(shade.getClass(), "postAnimateCollapseShade");
+                Field field = findField(shade.getClass(), "postCollapseActions");
+                Object value = field == null ? null : field.get(shade);
+                if (collapse != null && value instanceof ArrayList) {
+                    @SuppressWarnings("unchecked")
+                    ArrayList<Runnable> actions = (ArrayList<Runnable>) value;
+                    Runnable queued = () -> handler.post(capture);
+                    synchronized (actions) {
+                        actions.add(queued);
+                    }
+                    try {
+                        collapse.invoke(shade);
+                        handler.postDelayed(() -> {
+                            boolean pending;
+                            synchronized (actions) {
+                                pending = actions.remove(queued);
+                            }
+                            if (pending) capture.run();
+                        }, COLLAPSE_TIMEOUT);
+                        return;
+                    } catch (Throwable t) {
+                        synchronized (actions) {
+                            actions.remove(queued);
+                        }
+                        log(Log.WARN, TAG, "postAnimateCollapseShade failed", t);
                     }
                 }
             } catch (Throwable t) {
-                log(Log.WARN, TAG, "Unable to read postCollapseActions", t);
-            }
-
-            if (postCollapseActions != null) {
-                final ArrayList<Runnable> actions = postCollapseActions;
-                final Runnable scheduledCapture = () -> handler.post(capture);
-                final Runnable fallback = () -> {
-                    if (triggered.compareAndSet(false, true)) {
-                        synchronized (actions) {
-                            actions.remove(scheduledCapture);
-                        }
-                        takeScreenshot(appContext, handler);
-                    }
-                };
-                synchronized (actions) {
-                    actions.add(scheduledCapture);
-                }
-                try {
-                    Method collapse = findMethod(shadeController.getClass(), "postAnimateCollapseShade");
-                    if (collapse != null) {
-                        collapse.invoke(shadeController);
-                        // Safety net: if the collapse never reaches onClosingFinished, capture
-                        // anyway once the animation window has passed.
-                        handler.postDelayed(fallback, POST_COLLAPSE_TIMEOUT_MS);
-                        log(Log.INFO, TAG, "Collapsing shade, screenshot queued");
-                        return;
-                    }
-                } catch (Throwable t) {
-                    log(Log.WARN, TAG, "postAnimateCollapseShade failed", t);
-                }
-                synchronized (actions) {
-                    actions.remove(scheduledCapture);
-                }
+                log(Log.WARN, TAG, "ShadeController collapse failed", t);
             }
         }
 
-        // Fallback: collapse through StatusBarManager and capture after the animation.
         try {
-            Object statusBarManager = appContext.getSystemService(Context.STATUS_BAR_SERVICE);
-            if (statusBarManager != null) {
-                Method collapse = findMethod(statusBarManager.getClass(), "collapsePanels");
-                if (collapse != null) {
-                    collapse.invoke(statusBarManager);
-                }
+            Object statusBar = app.getSystemService(Context.STATUS_BAR_SERVICE);
+            if (statusBar != null) {
+                Method collapse = findMethod(statusBar.getClass(), "collapsePanels");
+                if (collapse != null) collapse.invoke(statusBar);
             }
         } catch (Throwable t) {
             log(Log.WARN, TAG, "collapsePanels failed", t);
         }
-        handler.postDelayed(capture, FALLBACK_SCREENSHOT_DELAY_MS);
-        log(Log.INFO, TAG, "Screenshot queued with delayed fallback");
+        handler.postDelayed(capture, SCREENSHOT_DELAY);
     }
 
-    private void takeScreenshot(Context context, Handler handler) {
+    private void requestScreenshot(Context context, Handler handler) {
         try {
             Class<?> helperClass = loadClass("com.android.internal.util.ScreenshotHelper");
-            Object helper = mScreenshotHelper;
+            Object helper = screenshotHelper;
             if (helper == null) {
                 Constructor<?> constructor = helperClass.getDeclaredConstructor(Context.class);
                 constructor.setAccessible(true);
                 helper = constructor.newInstance(context);
-                mScreenshotHelper = helper;
+                screenshotHelper = helper;
             }
-            Method takeScreenshot = findMethod(helperClass, "takeScreenshot",
-                    int.class, int.class, Handler.class, Consumer.class);
             if (takeScreenshot == null) {
-                throw new NoSuchMethodException("ScreenshotHelper.takeScreenshot");
+                takeScreenshot = require(findMethod(helperClass, "takeScreenshot",
+                        int.class, int.class, Handler.class, Consumer.class),
+                        "ScreenshotHelper.takeScreenshot");
             }
-            // type = 1 (FULLSCREEN), source = 7 (SCREEN_CAPTURE_UI)
-            takeScreenshot.invoke(helper, 1, 7, handler, null);
-            log(Log.INFO, TAG, "Screenshot requested");
+            takeScreenshot.invoke(helper, SCREENSHOT_TYPE_FULLSCREEN,
+                    SCREENSHOT_SOURCE_SCREEN_CAPTURE_UI, handler, null);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to request screenshot", t);
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Resources and reflection helpers
-    // ---------------------------------------------------------------------------------------------
-
-    private int resolveRes(Resources resources, String name, String type,
-                           int fallback, boolean cache) {
-        int res = type.equals("string") ? mLabelRes : mIconRes;
-        if (res != 0) {
-            return res;
-        }
-        if (resources != null) {
-            res = resources.getIdentifier(name, type, SYSTEMUI_PACKAGE);
-        }
-        if (res == 0) {
-            res = fallback;
-            if (resources == null || !cache) {
-                return res;
-            }
-        }
-        if (cache) {
-            if (type.equals("string")) {
-                mLabelRes = res;
-            } else {
-                mIconRes = res;
-            }
-        }
-        return res;
+    private int resource(Resources resources, String type, String name, int fallback) {
+        boolean isString = "string".equals(type);
+        int cached = isString ? labelRes : iconRes;
+        if (cached != 0) return cached;
+        int id = resources == null ? 0 : resources.getIdentifier(name, type, SYSTEMUI);
+        if (id == 0) return fallback;
+        if (isString) labelRes = id;
+        else iconRes = id;
+        return id;
     }
 
     private Object createTileSpec() {
-        if (mTileSpecCreate == null) {
-            log(Log.WARN, TAG, "TileSpec.create not available");
-            return null;
-        }
         try {
-            return mTileSpecCreate.invoke(mTileSpecCompanion, TILE_SPEC);
+            return tileSpecCreate.invoke(tileSpecCompanion, TILE);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "TileSpec.create failed", t);
             return null;
         }
     }
 
-    private String specOf(Object tileSpec) {
-        if (tileSpec == null || mTileSpecGetSpec == null) {
+    private String specOf(Object spec) {
+        try {
+            Object value = spec == null ? null : tileSpecGetSpec.invoke(spec);
+            return value instanceof String ? (String) value : null;
+        } catch (Throwable ignored) {
             return null;
         }
-        try {
-            Object value = mTileSpecGetSpec.invoke(tileSpec);
-            if (value instanceof String) {
-                return (String) value;
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
     }
 
     private Class<?> loadClass(String name) throws ClassNotFoundException {
-        return Class.forName(name, false, mClassLoader);
+        return Class.forName(name, false, classLoader);
     }
 
-    private static Object getField(Object target, String name) throws IllegalAccessException {
+    private static <T> T require(T value, String name) throws NoSuchFieldException {
+        if (value == null) throw new NoSuchFieldException(name);
+        return value;
+    }
+
+    private static Object readField(Object target, String name) throws IllegalAccessException {
         Field field = findField(target.getClass(), name);
         if (field == null) {
             throw new NoSuchFieldError(target.getClass().getName() + "." + name);
@@ -830,9 +579,7 @@ public class ScreenshotModule extends XposedModule {
 
     private static void setField(Object target, String name, Object value) {
         Field field = findField(target.getClass(), name);
-        if (field == null) {
-            return;
-        }
+        if (field == null) return;
         try {
             field.set(target, value);
         } catch (Throwable ignored) {
@@ -851,10 +598,10 @@ public class ScreenshotModule extends XposedModule {
         return null;
     }
 
-    private static Method findMethod(Class<?> type, String name, Class<?>... parameterTypes) {
+    private static Method findMethod(Class<?> type, String name, Class<?>... params) {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             try {
-                Method method = c.getDeclaredMethod(name, parameterTypes);
+                Method method = c.getDeclaredMethod(name, params);
                 method.setAccessible(true);
                 return method;
             } catch (NoSuchMethodException ignored) {
@@ -862,7 +609,7 @@ public class ScreenshotModule extends XposedModule {
         }
         for (Class<?> iface : type.getInterfaces()) {
             try {
-                Method method = iface.getMethod(name, parameterTypes);
+                Method method = iface.getMethod(name, params);
                 method.setAccessible(true);
                 return method;
             } catch (NoSuchMethodException ignored) {
@@ -871,22 +618,10 @@ public class ScreenshotModule extends XposedModule {
         return null;
     }
 
-    private static Method findOneArgMethod(Class<?> type, String name) {
+    private static Method findMethodByArity(Class<?> type, String name, int arity) {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             for (Method method : c.getDeclaredMethods()) {
-                if (method.getName().equals(name) && method.getParameterCount() == 1) {
-                    method.setAccessible(true);
-                    return method;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static Method findTwoArgMethod(Class<?> type, String name) {
-        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
-            for (Method method : c.getDeclaredMethods()) {
-                if (method.getName().equals(name) && method.getParameterCount() == 2) {
+                if (method.getName().equals(name) && method.getParameterCount() == arity) {
                     method.setAccessible(true);
                     return method;
                 }
